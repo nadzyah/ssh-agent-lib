@@ -50,13 +50,13 @@ use clap::Parser;
 use pgp::{
     crypto::{ecc_curve::ECCCurve, hash::HashAlgorithm, public_key::PublicKeyAlgorithm},
     packet::{
-        KeyFlags, PacketTrait, PublicKey, SignatureConfig, SignatureType, SignatureVersion,
-        Subpacket, SubpacketData, UserId,
+        KeyFlags, PacketTrait, PublicKey, SignatureConfig, SignatureType, Subpacket, SubpacketData,
+        UserId,
     },
     ser::Serialize,
     types::{
-        CompressionAlgorithm, KeyTrait, KeyVersion, Mpi, PublicKeyTrait, PublicParams,
-        SecretKeyTrait, Version,
+        CompressionAlgorithm, EcdhPublicParams, KeyVersion, Mpi, PkeskBytes, PublicKeyTrait,
+        PublicParams, SecretKeyTrait, Version,
     },
     Deserializable as _, Esk, KeyDetails, Message, PlainSessionKey, Signature,
 };
@@ -89,7 +89,7 @@ enum KeyRole {
 impl From<KeyRole> for PublicKeyAlgorithm {
     fn from(value: KeyRole) -> Self {
         match value {
-            KeyRole::Signing => PublicKeyAlgorithm::EdDSA,
+            KeyRole::Signing => PublicKeyAlgorithm::EdDSALegacy,
             KeyRole::Decryption => PublicKeyAlgorithm::ECDH,
         }
     }
@@ -106,18 +106,18 @@ fn ssh_to_pgp(pubkey: KeyData, key_role: KeyRole) -> PublicKey {
     key_bytes.insert(0, 0x40);
 
     let public_params = match key_role {
-        KeyRole::Signing => PublicParams::EdDSA {
+        KeyRole::Signing => PublicParams::EdDSALegacy {
             curve: ECCCurve::Ed25519,
-            q: key_bytes.into(),
+            q: Mpi::from_raw(key_bytes),
         },
         // most common values taken from
         // https://gitlab.com/sequoia-pgp/sequoia/-/issues/838#note_909813463
-        KeyRole::Decryption => PublicParams::ECDH {
+        KeyRole::Decryption => PublicParams::ECDH(EcdhPublicParams::Known {
             curve: ECCCurve::Curve25519,
-            p: key_bytes.into(),
+            p: Mpi::from_raw(key_bytes),
             hash: HashAlgorithm::SHA2_256,
             alg_sym: pgp::crypto::sym::SymmetricKeyAlgorithm::AES128,
-        },
+        }),
     };
 
     PublicKey::new(
@@ -146,19 +146,24 @@ impl WrappedKey {
 
     fn decrypt(
         &self,
-        mpis: &[Mpi],
+        values: &PkeskBytes,
     ) -> Result<(Vec<u8>, pgp::crypto::sym::SymmetricKeyAlgorithm), pgp::errors::Error> {
-        if let PublicParams::ECDH {
+        if let PublicParams::ECDH(EcdhPublicParams::Known {
             curve,
             alg_sym,
             hash,
             ..
-        } = self.public_key().public_params()
+        }) = self.public_key().public_params()
         {
-            let ciphertext = mpis[0].as_bytes();
+            let PkeskBytes::Ecdh {
+                public_point,
+                encrypted_session_key,
+            } = values
+            else {
+                unimplemented!();
+            };
 
-            // encrypted and wrapped value derived from the session key
-            let encrypted_session_key = mpis[2].as_bytes();
+            let ciphertext = public_point.as_bytes();
 
             let ciphertext = if *curve == ECCCurve::Curve25519 {
                 assert_eq!(
@@ -196,14 +201,15 @@ impl WrappedKey {
                 .expect("not to be empty")
                 .data[..];
 
-            let encrypted_key_len: usize = mpis[1].first().copied().map(Into::into).unwrap_or(0);
+            let encrypted_key_len = encrypted_session_key.len();
+            let fp = self.public_key.fingerprint();
 
             let decrypted_key: Vec<u8> = pgp::crypto::ecdh::derive_session_key(
                 shared_secret,
                 encrypted_session_key,
                 encrypted_key_len,
                 &(curve.clone(), *alg_sym, *hash),
-                &self.public_key.fingerprint(),
+                fp.as_bytes(),
             )?;
 
             // strip off the leading session key algorithm octet, and the two trailing checksum octets
@@ -230,8 +236,12 @@ impl std::fmt::Debug for WrappedKey {
     }
 }
 
-impl KeyTrait for WrappedKey {
-    fn fingerprint(&self) -> Vec<u8> {
+impl PublicKeyTrait for WrappedKey {
+    fn version(&self) -> pgp::types::KeyVersion {
+        self.public_key.version()
+    }
+
+    fn fingerprint(&self) -> pgp::types::Fingerprint {
         self.public_key.fingerprint()
     }
 
@@ -242,28 +252,39 @@ impl KeyTrait for WrappedKey {
     fn algorithm(&self) -> pgp::crypto::public_key::PublicKeyAlgorithm {
         self.public_key.algorithm()
     }
-}
 
-impl PublicKeyTrait for WrappedKey {
+    fn created_at(&self) -> &chrono::DateTime<chrono::Utc> {
+        self.public_key.created_at()
+    }
+
+    fn expiration(&self) -> Option<u16> {
+        self.public_key.expiration()
+    }
+
     fn verify_signature(
         &self,
         hash: pgp::crypto::hash::HashAlgorithm,
         data: &[u8],
-        sig: &[pgp::types::Mpi],
+        sig: &pgp::types::SignatureBytes,
     ) -> pgp::errors::Result<()> {
         self.public_key.verify_signature(hash, data, sig)
     }
 
-    fn encrypt<R: rand::prelude::CryptoRng + rand::prelude::Rng>(
+    fn encrypt<R: rand::CryptoRng + rand::Rng>(
         &self,
-        rng: &mut R,
+        rng: R,
         plain: &[u8],
-    ) -> pgp::errors::Result<Vec<pgp::types::Mpi>> {
-        self.public_key.encrypt(rng, plain)
+        typ: pgp::types::EskType,
+    ) -> pgp::errors::Result<pgp::types::PkeskBytes> {
+        self.public_key.encrypt(rng, plain, typ)
     }
 
-    fn to_writer_old(&self, writer: &mut impl std::io::Write) -> pgp::errors::Result<()> {
-        self.public_key.to_writer_old(writer)
+    fn serialize_for_hashing(&self, writer: &mut impl std::io::Write) -> pgp::errors::Result<()> {
+        self.public_key.serialize_for_hashing(writer)
+    }
+
+    fn public_params(&self) -> &pgp::types::PublicParams {
+        self.public_key.public_params()
     }
 }
 
@@ -285,7 +306,7 @@ impl SecretKeyTrait for WrappedKey {
         _key_pw: F,
         _hash: pgp::crypto::hash::HashAlgorithm,
         data: &[u8],
-    ) -> pgp::errors::Result<Vec<pgp::types::Mpi>>
+    ) -> pgp::errors::Result<pgp::types::SignatureBytes>
     where
         F: FnOnce() -> String,
     {
@@ -307,18 +328,14 @@ impl SecretKeyTrait for WrappedKey {
 
         assert_eq!(sig.len(), 64);
 
-        Ok(vec![
-            Mpi::from_raw_slice(&sig[..32]),
-            Mpi::from_raw_slice(&sig[32..]),
-        ])
+        Ok(pgp::types::SignatureBytes::Mpis(vec![
+            Mpi::from_slice(&sig[..32]),
+            Mpi::from_slice(&sig[32..]),
+        ]))
     }
 
     fn public_key(&self) -> Self::PublicKey {
         self.public_key.clone()
-    }
-
-    fn public_params(&self) -> &pgp::types::PublicParams {
-        self.public_key.public_params()
     }
 }
 
@@ -403,32 +420,28 @@ fn main() -> testresult::TestResult {
                     Default::default(),
                     Default::default(),
                     vec![CompressionAlgorithm::Uncompressed].into(),
+                    Default::default(),
                     None,
                 ),
                 subkeys,
             );
-            let signed_pk = composed_pk.sign(&signer, String::new)?;
+            let signed_pk = composed_pk.sign(rand::rngs::OsRng, &signer, String::new)?;
             signed_pk.to_writer(&mut std::io::stdout())?;
         }
         Args::Sign => {
             let signer = WrappedKey::new(pubkey.clone(), client, KeyRole::Signing);
-            let signature = SignatureConfig::new_v4(
-                SignatureVersion::V4,
+            let mut signature = SignatureConfig::v4(
                 SignatureType::Binary,
                 signer.algorithm(),
                 HashAlgorithm::SHA2_256,
-                vec![
-                    Subpacket::regular(SubpacketData::SignatureCreationTime(
-                        std::time::SystemTime::now().into(),
-                    )),
-                    Subpacket::regular(SubpacketData::Issuer(signer.key_id())),
-                    Subpacket::regular(SubpacketData::IssuerFingerprint(
-                        KeyVersion::V4,
-                        signer.fingerprint().into(),
-                    )),
-                ],
-                vec![],
             );
+            signature.hashed_subpackets = vec![
+                Subpacket::regular(SubpacketData::SignatureCreationTime(
+                    std::time::SystemTime::now().into(),
+                )),
+                Subpacket::regular(SubpacketData::Issuer(signer.key_id())),
+                Subpacket::regular(SubpacketData::IssuerFingerprint(signer.fingerprint())),
+            ];
 
             let mut hasher = signature.hash_alg.new_hasher()?;
 
@@ -453,16 +466,16 @@ fn main() -> testresult::TestResult {
                 panic!("not encrypted");
             };
 
-            let mpis = if let Esk::PublicKeyEncryptedSessionKey(ref k) = esk[0] {
-                k.mpis()
+            let pkesk_values = if let Esk::PublicKeyEncryptedSessionKey(ref k) = esk[0] {
+                k.values().expect("values to be valid")
             } else {
                 panic!("whoops")
             };
 
             let (session_key, session_key_algorithm) =
-                decryptor.unlock(String::new, |priv_key| priv_key.decrypt(mpis))?;
+                decryptor.unlock(String::new, |priv_key| priv_key.decrypt(pkesk_values))?;
 
-            let plain_session_key = PlainSessionKey::V4 {
+            let plain_session_key = PlainSessionKey::V3_4 {
                 key: session_key,
                 sym_alg: session_key_algorithm,
             };
